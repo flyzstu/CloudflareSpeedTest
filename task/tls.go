@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -25,10 +26,10 @@ var (
 	ECHConfigBytes []byte
 	baseTLSConfig  *tls.Config
 	tlsInitMu      sync.RWMutex
-	reECHParam = regexp.MustCompile(`ech="?([A-Za-z0-9+/=]+)"?`)
+	reECHParam     = regexp.MustCompile(`ech="?([A-Za-z0-9+/=]+)"?`)
 )
 
-const defaultCloudflareECHConfigB64 = "AEX+DQBBsgAgACCILyIIZykc/vv4HTNald4Zfq9FJavc6/qVfc93+spYKwAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
+const defaultCloudflareECHConfigB64 = "AEX+DQBBSwAgACCNW8wSHmi17rMrvYaoY7qVrYjVbrt04qwPDQcs8RdscgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA="
 
 type dohResponse struct {
 	Status int `json:"Status"`
@@ -99,7 +100,7 @@ func fetchECHConfig(domain string) ([]byte, error) {
 		fmt.Sprintf("https://dns.google/resolve?name=%s&type=HTTPS", url.QueryEscape(domain)),
 	}
 
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second}
 	var lastErr error
 
 	for _, endpoint := range dohServers {
@@ -142,6 +143,7 @@ func fetchECHConfig(domain string) ([]byte, error) {
 
 	// Fallback to default Cloudflare public ECH config if DoH queries failed
 	if decoded, err := base64.StdEncoding.DecodeString(defaultCloudflareECHConfigB64); err == nil && len(decoded) > 0 {
+		fmt.Fprintln(os.Stderr, "[警告] DoH 获取 ECH config 失败，回退到内置 config（可能已过期）")
 		return decoded, nil
 	}
 

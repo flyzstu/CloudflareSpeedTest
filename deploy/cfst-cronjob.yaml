@@ -18,18 +18,47 @@ data:
     set -eu
 
     # 运行测速并把多出口结果推送到 Mattermost（镜像内自带 cfst 与 ip.txt）
+    # tag|测速地址|允许的边缘 colo（逗号分隔；-cfcolo 是过滤，不是强制指定）
     TARGETS="
-    aliyunsg-xhttp|https://sin.piccdn.click/__down?file=100mb
-    hwhk-xhttp|https://hkg.piccdn.click/__down?file=100mb
-    awsjp-xhttp|https://nrt.piccdn.click/__down?file=100mb
-    aliyunus-xhttp|https://sjc.piccdn.click/__down?file=100mb
-    rnlax-xhttp|https://lax.piccdn.click/__down?file=100mb
-    fr-xhttp|https://par.piccdn.click/__down?file=100mb
+    aliyunsg-xhttp|https://sin.piccdn.click/20mb.zip|SIN
+    hwhk-xhttp|https://hkg.piccdn.click/20mb.zip|HKG,SIN
+    lax2-xhttp|https://lax2.piccdn.click/__down?file=100mb|LAX
+    aliyunus-xhttp|https://iad.piccdn.click/20mb.zip|LAX
+    rnlax-xhttp|https://lax.piccdn.click/20mb.zip|LAX
+    fr-xhttp|https://par.piccdn.click/__down?file=100mb|LAX,SIN
     "
 
     CANDIDATE_JSON="/tmp/candidates.json"
     CANDIDATE_TXT="/tmp/candidate_ips.txt"
-    ECH_CONFIG="${ECH_CONFIG:-AEX+DQBBsgAgACCILyIIZykc/vv4HTNald4Zfq9FJavc6/qVfc93+spYKwAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=}"
+    DEBUG_FLAG=""
+    [ "${CFST_DEBUG:-0}" = "1" ] && DEBUG_FLAG="-debug"
+
+    # 可选：输出机器可读结果（tag, ip, speed, latency, colo, note）
+    RESULT_DIR="${RESULT_DIR:-}"
+    RUN_DATE="${RUN_DATE:-$(date +%F)}"
+    RESULT_FILE=""
+    if [ -n "$RESULT_DIR" ]; then
+      mkdir -p "$RESULT_DIR"
+      RESULT_FILE="$RESULT_DIR/${RUN_DATE}.tsv"
+      : > "$RESULT_FILE"
+    fi
+
+    # ECH config 与域名/zone 绑定且会轮换，必须实时从 DoH 获取，不能硬编码
+    fetch_ech() {
+      domain="$1"
+      for doh in \
+        "https://223.5.5.5/resolve?name=${domain}&type=65" \
+        "https://cloudflare-dns.com/dns-query?name=${domain}&type=HTTPS"; do
+        ech=$(curl -s --max-time 8 -H 'accept: application/dns-json' "$doh" 2>/dev/null \
+          | jq -r '.Answer[]? | select(.type==65) | .data' 2>/dev/null \
+          | tr ' ' '\n' | grep '^ech=' | head -1 | cut -d= -f2- | tr -d '"')
+        if [ -n "$ech" ]; then
+          printf '%s' "$ech"
+          return 0
+        fi
+      done
+      return 1
+    }
 
     bark() {
       info="$1"
@@ -44,7 +73,7 @@ data:
           -d @- || true
     }
 
-    echo "=== [阶段 1] 全局低延迟初筛 (Top 15 候选池) ==="
+    echo "=== [阶段 1] 全局低延迟初筛 (Top 50 候选池) ==="
     cfst -f /ip.txt \
       -t 4 \
       -dn 0 -dd \
@@ -54,13 +83,21 @@ data:
       -json "$CANDIDATE_JSON" || true
 
     if [ -s "$CANDIDATE_JSON" ]; then
-      jq -r '.results[:15][].ip // empty' "$CANDIDATE_JSON" > "$CANDIDATE_TXT"
+      jq -r '.results[:50][].ip // empty' "$CANDIDATE_JSON" > "$CANDIDATE_TXT"
     fi
 
     if [ ! -s "$CANDIDATE_TXT" ]; then
       echo "严格零丢包初筛未产生结果，尝试基础延迟初筛..."
       cfst -f /ip.txt -t 2 -dn 0 -dd -tl "${CFST_TL:-220}" -o "" -p 0 -json "$CANDIDATE_JSON" || true
-      jq -r '.results[:15][].ip // empty' "$CANDIDATE_JSON" > "$CANDIDATE_TXT"
+      jq -r '.results[:50][].ip // empty' "$CANDIDATE_JSON" > "$CANDIDATE_TXT"
+    fi
+
+    # 已验证的高带宽边缘 IP；LAX 目标优先单独测这些，失败再回退全量候选池
+    PREFERRED_IPS="${CFST_PREFERRED_IPS:-104.18.52.172}"
+    PREFERRED_TXT="/tmp/preferred_ips.txt"
+    : > "$PREFERRED_TXT"
+    if [ -n "$PREFERRED_IPS" ]; then
+      printf '%s\n' $PREFERRED_IPS > "$PREFERRED_TXT"
     fi
 
     COUNT=$(wc -l < "$CANDIDATE_TXT" 2>/dev/null || echo "0")
@@ -68,42 +105,137 @@ data:
 
     REPORT=""
 
+    run_cfst() { # $1=候选文件 $2=ECH config $3=colo 参数 $4=下载测速数量
+      cfst -f "$1" \
+        -url "$url" \
+        -ech \
+        -ech-config "$2" \
+        -h2 \
+        -h2-multiplex 4 \
+        $3 \
+        -dn "$4" \
+        -dt "${CFST_DT:-10}" \
+        -o "" -p 0 \
+        -json "$out_json" $DEBUG_FLAG || true
+    }
+
+    read_best() { # $1=JSON 文件
+      best_ip=$(jq -r '.best.ip // empty' "$1" 2>/dev/null || true)
+      best_speed=$(jq -r '.best.download_speed_mb_per_second // 0' "$1" 2>/dev/null || echo 0)
+      best_delay=$(jq -r '.best.latency_ms // 0' "$1" 2>/dev/null || echo 0)
+      best_colo=$(jq -r '.best.colo // "-"' "$1" 2>/dev/null || echo -)
+    }
+
     echo "=== [阶段 2] 各地域出口 ECH + H2 精确测速 ==="
     for item in $TARGETS; do
       [ -z "$item" ] && continue
       tag=$(echo "$item" | cut -d'|' -f1)
       url=$(echo "$item" | cut -d'|' -f2)
+      colo=$(echo "$item" | cut -d'|' -f3)
+      domain=$(echo "$url" | sed -E 's#^https?://([^/]+).*#\1#')
 
       echo "--> 正在测试出口: $tag ($url)"
-      out_json="/tmp/res_${tag}.json"
-
-      # 针对候选池进行真实 ECH + H2 + 4并发流测试，测速前 1 个，限制 5 秒
-      cfst -f "$CANDIDATE_TXT" \
-        -url "$url" \
-        -ech \
-        -ech-config "$ECH_CONFIG" \
-        -h2 \
-        -h2-multiplex 4 \
-        -dn 1 \
-        -dt "${CFST_DT:-5}" \
-        -o "" -p 0 \
-        -json "$out_json" || true
-
-      best_ip=$(jq -r '.best.ip // empty' "$out_json" 2>/dev/null || echo "")
-      best_speed=$(jq -r '.best.download_speed_mb_per_second // 0' "$out_json" 2>/dev/null || echo "0")
-      best_delay=$(jq -r '.best.latency_ms // 0' "$out_json" 2>/dev/null || echo "0")
-      best_colo=$(jq -r '.best.colo // "-"' "$out_json" 2>/dev/null || echo "-")
-
-      if [ -n "$best_ip" ]; then
-        line="- **${tag}**: \`${best_ip}\` | 速度: ${best_speed} MB/s | 延迟: ${best_delay} ms (${best_colo})"
-        echo "  [OK] $line"
-        REPORT="${REPORT}
-    ${line}"
+      if [ -n "$RESULT_DIR" ]; then
+        mkdir -p "$RESULT_DIR/json"
+        out_json="$RESULT_DIR/json/${tag}.json"
       else
-        line="- **${tag}**: ❌ 无可用 IP (ECH 握手失败或 H2 多流复用被阻断)"
+        out_json="/tmp/res_${tag}.json"
+      fi
+      rm -f "$out_json"
+      colo_arg=""
+      [ -n "$colo" ] && colo_arg="-cfcolo $colo"
+
+      # 显式 ECH_CONFIG 优先，否则按目标域名从 DoH 实时解析（避免用到过期的公共 config）
+      if [ -n "${ECH_CONFIG:-}" ]; then
+        ech_config="$ECH_CONFIG"
+      else
+        ech_config=$(fetch_ech "$domain" || true)
+      fi
+
+      if [ -z "$ech_config" ]; then
+        line="- **${tag}**: ❌ 无法获取 ECH config（DoH 查询失败，域名 ${domain}）"
         echo "  [FAIL] $line"
         REPORT="${REPORT}
     ${line}"
+        if [ -n "$RESULT_FILE" ]; then
+          printf '%s\t-\t0\t0\t-\tfail\n' "$tag" >> "$RESULT_FILE"
+        fi
+        continue
+      fi
+
+      # LAX 目标先测优选 IP（快且稳定），其他目标直接测全量候选池
+      candidate_file="$CANDIDATE_TXT"
+      dn=8
+      note=""
+      case ",$colo," in
+        *,LAX,*)
+          if [ -s "$PREFERRED_TXT" ]; then
+            candidate_file="$PREFERRED_TXT"
+            dn=3
+            note=" [preferred]"
+          fi
+          ;;
+      esac
+
+      run_cfst "$candidate_file" "$ech_config" "$colo_arg" "$dn"
+      read_best "$out_json"
+
+      # 优选 IP 失败时先刷新 ECH 重试同一个 IP（ECH config 轮换很频繁）
+      if [ -z "$best_ip" ] && [ "$candidate_file" != "$CANDIDATE_TXT" ]; then
+        echo "  [WARN] ${tag} 优选 IP 首次失败，刷新 ECH 后重试..."
+        fresh_ech=$(fetch_ech "$domain" || true)
+        if [ -n "$fresh_ech" ]; then
+          ech_config="$fresh_ech"
+        fi
+        run_cfst "$candidate_file" "$ech_config" "$colo_arg" "$dn"
+        read_best "$out_json"
+      fi
+
+      # 优选 IP 仍失败，回退全量候选池
+      if [ -z "$best_ip" ] && [ "$candidate_file" != "$CANDIDATE_TXT" ]; then
+        echo "  [WARN] ${tag} 优选 IP 仍失败，回退全量候选池..."
+        candidate_file="$CANDIDATE_TXT"
+        dn=8
+        note=""
+        run_cfst "$candidate_file" "$ech_config" "$colo_arg" "$dn"
+        read_best "$out_json"
+      fi
+
+      # 其他目标失败时刷新 ECH 再试一次
+      if [ -z "$best_ip" ]; then
+        echo "  [WARN] ${tag} 首次失败，刷新 ECH config 后重试..."
+        fresh_ech=$(fetch_ech "$domain" || true)
+        if [ -n "$fresh_ech" ]; then
+          ech_config="$fresh_ech"
+        fi
+        run_cfst "$candidate_file" "$ech_config" "$colo_arg" "$dn"
+        read_best "$out_json"
+      fi
+
+      # 指定边缘仍不可达时回退任意边缘，保证报告有结果
+      if [ -z "$best_ip" ] && [ -n "$colo" ]; then
+        echo "  [WARN] ${tag} 在 ${colo} 无结果，回退任意边缘重试..."
+        run_cfst "$CANDIDATE_TXT" "$ech_config" "" 8
+        read_best "$out_json"
+        note=" [fallback]"
+      fi
+
+      if [ -n "$best_ip" ]; then
+        line="- **${tag}**: \`${best_ip}\` | 速度: ${best_speed} MB/s | 延迟: ${best_delay} ms (${best_colo})${note}"
+        echo "  [OK] $line"
+        REPORT="${REPORT}
+    ${line}"
+        if [ -n "$RESULT_FILE" ]; then
+          printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$tag" "$best_ip" "$best_speed" "$best_delay" "$best_colo" "${note# }" >> "$RESULT_FILE"
+        fi
+      else
+        line="- **${tag}**: ❌ 无可用 IP (${colo:-任意} 边缘无候选 / ECH·H2 校验失败)"
+        echo "  [FAIL] $line"
+        REPORT="${REPORT}
+    ${line}"
+        if [ -n "$RESULT_FILE" ]; then
+          printf '%s\t-\t0\t0\t-\tfail\n' "$tag" >> "$RESULT_FILE"
+        fi
       fi
     done
 
@@ -116,6 +248,10 @@ data:
 
     echo "$MSG"
     bark "$MSG"
+
+    if [ -n "$RESULT_FILE" ]; then
+      cp "$RESULT_FILE" "$RESULT_DIR/latest.tsv"
+    fi
 ---
 apiVersion: batch/v1
 kind: CronJob
